@@ -17,6 +17,8 @@ import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
+import androidx.media3.transformer.VideoEncoderSettings
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
@@ -37,11 +39,17 @@ import kotlin.coroutines.resumeWithException
 object VideoUpscaler {
     /** Skala + penajaman di GPU; audio disalin apa adanya bila memungkinkan. */
     suspend fun run(
-        context: Context, uri: Uri, w: Int, h: Int, sharpness: Float, output: File,
+        context: Context, uri: Uri, w: Int, h: Int, scale: Float, sharpness: Float, output: File,
         onProgress: (Float) -> Unit,
     ): ExportResult = withContext(Dispatchers.Main) {   // Transformer wajib di main thread
         suspendCancellableCoroutine { cont ->
+            // Bitrate default terlalu hemat sehingga detail hilang lagi saat dikodekan.
+            val bitrate = (w.toLong() * h * 30 * 0.18).toLong().coerceIn(6_000_000L, 60_000_000L).toInt()
+            val encoder = DefaultEncoderFactory.Builder(context)
+                .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(bitrate).build())
+                .build()
             val transformer = Transformer.Builder(context)
+                .setEncoderFactory(encoder)
                 .setVideoMimeType(if (h.coerceAtMost(w) >= 1440 && hasHevc()) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264)
                 .addListener(object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {
@@ -60,7 +68,7 @@ object VideoUpscaler {
                         emptyList(),
                         listOf(
                             Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT),
-                            SharpenEffect(sharpness),
+                            SharpenEffect(sharpness, scale),
                         ),
                     )
                 )
@@ -92,12 +100,12 @@ object VideoUpscaler {
     }
 }
 
-private class SharpenEffect(private val strength: Float) : GlEffect {
+private class SharpenEffect(private val strength: Float, private val scale: Float) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
-        SharpenProgram(useHdr, strength)
+        SharpenProgram(useHdr, strength, scale)
 }
 
-private class SharpenProgram(useHdr: Boolean, private val strength: Float) :
+private class SharpenProgram(useHdr: Boolean, private val strength: Float, private val scale: Float) :
     BaseGlShaderProgram(useHdr, 1) {
 
     private val program = try {
@@ -110,7 +118,9 @@ private class SharpenProgram(useHdr: Boolean, private val strength: Float) :
     private var texel = floatArrayOf(0f, 0f)
 
     override fun configure(inputWidth: Int, inputHeight: Int): Size {
-        texel = floatArrayOf(1f / inputWidth, 1f / inputHeight)
+        // Jarak sampel mengikuti faktor perbesaran: tepi yang melebar tetap terdeteksi.
+        val radius = (scale * 0.8f).coerceIn(1f, 2.5f)
+        texel = floatArrayOf(radius / inputWidth, radius / inputHeight)
         return Size(inputWidth, inputHeight)
     }
 
@@ -160,10 +170,18 @@ private class SharpenProgram(useHdr: Boolean, private val strength: Float) :
               vec3 r = texture2D(uTex, vUv + vec2(uTexel.x, 0.0)).rgb;
               vec3 t = texture2D(uTex, vUv + vec2(0.0, uTexel.y)).rgb;
               vec3 b = texture2D(uTex, vUv - vec2(0.0, uTexel.y)).rgb;
+              vec3 d1 = texture2D(uTex, vUv + uTexel * 0.7).rgb;
+              vec3 d2 = texture2D(uTex, vUv - uTexel * 0.7).rgb;
+              vec3 d3 = texture2D(uTex, vUv + vec2(uTexel.x, -uTexel.y) * 0.7).rgb;
+              vec3 d4 = texture2D(uTex, vUv + vec2(-uTexel.x, uTexel.y) * 0.7).rgb;
+              vec3 blur = (l + r + t + b + d1 + d2 + d3 + d4) / 8.0;
               vec3 lo = min(c, min(min(l, r), min(t, b)));
               vec3 hi = max(c, max(max(l, r), max(t, b)));
-              vec3 s = c + uStrength * (4.0 * c - l - r - t - b) * 0.5;
-              gl_FragColor = vec4(clamp(s, lo, hi), 1.0);
+              vec3 detail = c - blur;
+              // Abaikan beda yang sangat kecil supaya noise tidak ikut dipertegas.
+              detail *= smoothstep(0.004, 0.03, length(detail));
+              vec3 s = c + detail * uStrength * 2.5;
+              gl_FragColor = vec4(clamp(s, lo - 0.06, hi + 0.06), 1.0);
             }
         """
     }

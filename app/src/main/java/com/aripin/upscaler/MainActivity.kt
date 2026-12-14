@@ -61,8 +61,11 @@ private fun Screen(vm: MainViewModel) {
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Pilih gambar / video") }
 
-        (s.resultPreview ?: s.preview)?.let {
-            Text(if (s.resultPreview != null) "Hasil" else "Asli")
+        val before = s.before
+        val after = s.after
+        if (before != null && after != null) Compare(before, after)
+        else s.preview?.let {
+            Text("Asli")
             Image(it.asImageBitmap(), null, Modifier.fillMaxWidth().heightIn(max = 320.dp), contentScale = ContentScale.Fit)
         }
 

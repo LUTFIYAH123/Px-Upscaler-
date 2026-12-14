@@ -22,11 +22,12 @@ data class UiState(
     val preview: Bitmap? = null,
     val target: Target? = null,
     val useAi: Boolean = true,
-    val sharpness: Float = 0.5f,
+    val sharpness: Float = 0.7f,
     val busy: Boolean = false,
     val progress: Float = 0f,
     val result: Uri? = null,
-    val resultPreview: Bitmap? = null,
+    val before: Bitmap? = null,
+    val after: Bitmap? = null,
     val message: String? = null,
 )
 
@@ -70,7 +71,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val target = s.target ?: return
         val context = getApplication<Application>()
         val (w, h) = target.size(source)
-        state = s.copy(busy = true, progress = 0f, message = null, result = null, resultPreview = null)
+        state = s.copy(busy = true, progress = 0f, message = null, result = null, before = null, after = null)
 
         job = viewModelScope.launch {
             val temp = File(context.cacheDir, "upscale.mp4")
@@ -80,18 +81,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 if (source.isVideo) {
                     temp.delete()
-                    val r = VideoUpscaler.run(context, uri, w, h, s.sharpness, temp, progress)
+                    val scale = w.toFloat() / source.width
+                    val r = VideoUpscaler.run(context, uri, w, h, scale, s.sharpness, temp, progress)
                     val saved = withContext(Dispatchers.IO) { MediaSaver.video(context, temp) }
                     // Encoder HP bisa menurunkan resolusi; tampilkan ukuran yang benar-benar jadi.
-                    state = state.copy(result = saved, message = "Tersimpan di Movies/Upscaler (${r.width}×${r.height})")
+                    val (before, after) = withContext(Dispatchers.IO) { frame(uri) to frame(saved) }
+                    state = state.copy(result = saved, before = before, after = after, message = "Tersimpan di Movies/Upscaler (${r.width}×${r.height})")
                 } else {
-                    val (saved, preview) = withContext(Dispatchers.Default) {
+                    val (saved, before, after) = withContext(Dispatchers.Default) {
                         val src = ImageUpscaler.decode(context, uri)
                         val out = if (s.useAi) ImageUpscaler.ai(context, src, w, h, progress)
                         else ImageUpscaler.fast(src, w, h, progress)
-                        MediaSaver.image(context, out) to thumbnail(out)
+                        Triple(MediaSaver.image(context, out), src, out)
                     }
-                    state = state.copy(result = saved, resultPreview = preview, message = "Tersimpan di Pictures/Upscaler ($w×$h)")
+                    state = state.copy(result = saved, before = before, after = after, message = "Tersimpan di Pictures/Upscaler ($w×$h)")
                 }
             } catch (e: CancellationException) {
                 state = state.copy(message = "Dibatalkan")
@@ -106,6 +109,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /** Frame di detik ke-1 (atau awal) untuk perbandingan sebelum/sesudah. */
+    private fun frame(uri: Uri): Bitmap? = runCatching {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(getApplication<Application>(), uri)
+            r.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST)
+        } finally {
+            r.release()
+        }
+    }.getOrNull()
 
     private fun thumbnail(b: Bitmap): Bitmap {
         val scale = 1080f / maxOf(b.width, b.height)
